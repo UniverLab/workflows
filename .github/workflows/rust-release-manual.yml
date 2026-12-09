@@ -40,6 +40,10 @@ on:
         description: "Binary name (e.g. canopy, texforge)"
         type: string
         required: true
+      alias-binary-names:
+        description: "Space-separated extra bin targets released as their own archives, listed in the same signed SHA256SUMS.txt (e.g. an old name kept so its updater keeps working)"
+        type: string
+        default: ""
       system-packages:
         description: "Space-separated apt packages for the Linux build and the publish job"
         type: string
@@ -111,6 +115,7 @@ jobs:
     uses: UniverLab/workflows/.github/workflows/rust-release-build.yml@main
     with:
       binary-name: ${{ inputs.binary-name }}
+      alias-binary-names: ${{ inputs.alias-binary-names }}
       ref: ${{ github.sha }}
       system-packages: ${{ inputs.system-packages }}
       system-packages-brew: ${{ inputs.system-packages-brew }}

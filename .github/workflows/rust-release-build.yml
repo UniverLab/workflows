@@ -12,13 +12,17 @@ name: Rust Release Build
 #   release-meta         meta.json: {bin, tag, tree, sha} — the git tree hash is
 #                        what rust-release.yml compares against the tag's tree
 #                        before it publishes these binaries.
-#   release-pkg-<target> <bin>-<tag>-<target>.tar.gz | .zip
+#   release-pkg-<target> <bin>-<tag>-<target>.tar.gz | .zip (plus one per alias-binary-names)
 
 on:
   workflow_call:
     inputs:
       binary-name:
         description: "Binary name; empty derives the first bin target from cargo metadata"
+        type: string
+        default: ""
+      alias-binary-names:
+        description: "Space-separated extra bin targets of the same crate packaged as their own <alias>-<tag>-<target> archives (e.g. an old name kept for compatibility)"
         type: string
         default: ""
       ref:
@@ -153,20 +157,31 @@ jobs:
 
       - name: Package (unix)
         if: matrix.archive == 'tar.gz'
+        env:
+          ALIASES: ${{ inputs.alias-binary-names }}
         run: |
+          mkdir -p dist
           cd target/${{ matrix.target }}/release
-          tar czf "../../../${{ needs.meta.outputs.bin }}-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.tar.gz" ${{ needs.meta.outputs.bin }}
+          for b in ${{ needs.meta.outputs.bin }} $ALIASES; do
+            tar czf "../../../dist/${b}-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.tar.gz" "$b"
+          done
 
       - name: Package (windows)
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          ALIASES: ${{ inputs.alias-binary-names }}
         run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
           cd target/${{ matrix.target }}/release
-          Compress-Archive -Path ${{ needs.meta.outputs.bin }}.exe -DestinationPath "../../../${{ needs.meta.outputs.bin }}-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.zip"
+          $bins = @("${{ needs.meta.outputs.bin }}") + ($env:ALIASES -split '\s+' | Where-Object { $_ })
+          foreach ($b in $bins) {
+            Compress-Archive -Path "$b.exe" -DestinationPath "../../../dist/$b-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.zip"
+          }
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-pkg-${{ matrix.target }}
-          path: ${{ needs.meta.outputs.bin }}-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.*
+          path: dist/*-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.*
           if-no-files-found: error
           retention-days: 30
