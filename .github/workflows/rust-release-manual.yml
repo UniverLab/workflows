@@ -8,7 +8,9 @@ name: Rust Release (manual)
 #   build    - release binaries for every target (rust-release-build.yml)
 #   publish  - crates.io, in the caller's `production` environment: it waits
 #              for an admin's approval and only accepts main. Trusted
-#              Publishing (OIDC): no registry token is stored anywhere.
+#              Publishing (OIDC); only a crate's first publish uses the
+#              org CARGO_REGISTRY_TOKEN, and a version already on
+#              crates.io is skipped so a failed release can be rerun.
 #   release  - tag + GitHub release, only after the crate is published, so a
 #              tag always names something that really shipped.
 #
@@ -34,6 +36,9 @@ on:
     secrets:
       MINISIGN_SECRET_KEY:
         description: "Unencrypted minisign secret key that signs SHA256SUMS.txt (org secret; pass it or use secrets: inherit)"
+        required: false
+      CARGO_REGISTRY_TOKEN:
+        description: "Org crates.io token, used only for a crate's first publish (Trusted Publishing cannot create a crate)"
         required: false
     inputs:
       binary-name:
@@ -143,16 +148,53 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y ${{ inputs.system-packages }}
 
+      # Trusted Publishing cannot create a crate, and a rerun after a failed
+      # tag step must not publish twice. new: first publish with the org
+      # token; published: this version is already on crates.io, skip.
+      - name: Check crates.io
+        id: registry
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          CRATE=$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; m=json.load(sys.stdin); print(m["packages"][0]["name"])')
+          UA="UniverLab release workflow (github.com/UniverLab/workflows)"
+          code=$(curl -s -o /dev/null -w '%{http_code}' -A "$UA" "https://crates.io/api/v1/crates/${CRATE}")
+          if [ "$code" = "404" ]; then
+            state=new
+          elif [ "$code" = "200" ]; then
+            vcode=$(curl -s -o /dev/null -w '%{http_code}' -A "$UA" "https://crates.io/api/v1/crates/${CRATE}/${VERSION}")
+            if [ "$vcode" = "200" ]; then state=published; else state=existing; fi
+          else
+            echo "::error::crates.io answered ${code} for ${CRATE}"
+            exit 1
+          fi
+          echo "crate=${CRATE}" >> "$GITHUB_OUTPUT"
+          echo "state=${state}" >> "$GITHUB_OUTPUT"
+          echo "${CRATE} ${VERSION}: ${state}"
+
       - name: Authenticate with crates.io (trusted publishing)
         id: auth
+        if: steps.registry.outputs.state == 'existing'
         uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
 
       # Pre-releases (0.1.0-beta.4) are published too: Cargo never selects a
       # pre-release unless the user asks for it by exact version.
       - name: Cargo publish
+        if: steps.registry.outputs.state != 'published'
         env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --locked
+          CARGO_REGISTRY_TOKEN: ${{ steps.registry.outputs.state == 'new' && secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
+        run: |
+          if [ -z "$CARGO_REGISTRY_TOKEN" ]; then
+            echo "::error::No crates.io token: a new crate needs the org CARGO_REGISTRY_TOKEN (caller passes secrets: inherit)"
+            exit 1
+          fi
+          cargo publish --locked
+
+      - name: Add the owners team to a new crate
+        if: steps.registry.outputs.state == 'new'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo owner --add github:univerlab:owners "${{ steps.registry.outputs.crate }}" || echo "::warning::could not add github:univerlab:owners; run crates-owners.yml"
 
   release:
     name: Tag and GitHub Release
