@@ -45,6 +45,14 @@ on:
         description: "Linux target triple. The default is a static musl binary; a crate that loads a glibc-only native library (canopy's ONNX Runtime) passes x86_64-unknown-linux-gnu"
         type: string
         default: x86_64-unknown-linux-musl
+      linux-runner:
+        description: "Runner image of the Linux build; a glibc binary needs at least this image's glibc, so an older image lowers the floor"
+        type: string
+        default: ubuntu-24.04
+      linux-verify-script:
+        description: "Path in the caller repo of a script run as `bash <script> <binary>` on the Linux release binary before it is packaged; a failure stops the release before anything is published"
+        type: string
+        default: ""
       features:
         description: "Cargo features for every release build (comma-separated); empty builds the default features"
         type: string
@@ -76,6 +84,7 @@ jobs:
           BIN_INPUT: ${{ inputs.binary-name }}
           WINDOWS: ${{ inputs.include-windows }}
           LINUX_TARGET: ${{ inputs.linux-target }}
+          LINUX_RUNNER: ${{ inputs.linux-runner }}
         run: |
           version=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/' | tr -d '\r' | xargs)
           tag="v${version}"
@@ -88,7 +97,7 @@ jobs:
           tree=$(git rev-parse 'HEAD^{tree}')
           # A glibc target needs at least the builder's glibc to run, so Linux stays
           # on a pinned image: ubuntu-latest moved to 26.04, which requires glibc 2.43.
-          matrix='[{"target":"'"$LINUX_TARGET"'","os":"ubuntu-24.04","archive":"tar.gz"},{"target":"aarch64-apple-darwin","os":"macos-latest","archive":"tar.gz"},{"target":"x86_64-apple-darwin","os":"macos-latest","archive":"tar.gz"}'
+          matrix='[{"target":"'"$LINUX_TARGET"'","os":"'"$LINUX_RUNNER"'","archive":"tar.gz"},{"target":"aarch64-apple-darwin","os":"macos-latest","archive":"tar.gz"},{"target":"x86_64-apple-darwin","os":"macos-latest","archive":"tar.gz"}'
           if [ "$WINDOWS" = "true" ]; then
             matrix="${matrix},{\"target\":\"x86_64-pc-windows-msvc\",\"os\":\"windows-latest\",\"archive\":\"zip\"}"
           fi
@@ -154,6 +163,13 @@ jobs:
         env:
           FEATURES: ${{ inputs.features }}
         run: cargo build --locked --release --target ${{ matrix.target }} ${FEATURES:+--features "$FEATURES"}
+
+      - name: Verify the Linux binary
+        if: runner.os == 'Linux' && inputs.linux-verify-script != ''
+        env:
+          VERIFY_SCRIPT: ${{ inputs.linux-verify-script }}
+          BINARY: target/${{ matrix.target }}/release/${{ needs.meta.outputs.bin }}
+        run: bash "$VERIFY_SCRIPT" "$BINARY"
 
       - name: Package (unix)
         if: matrix.archive == 'tar.gz'
