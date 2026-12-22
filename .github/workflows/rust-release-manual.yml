@@ -65,6 +65,14 @@ on:
         description: "Linux target triple for the release binary (see rust-release-build.yml)"
         type: string
         default: x86_64-unknown-linux-musl
+      linux-runner:
+        description: "Runner image of the Linux build; a glibc binary needs at least this image's glibc, so an older image lowers the floor"
+        type: string
+        default: ubuntu-24.04
+      linux-verify-script:
+        description: "Path in the caller repo of a script run as `bash <script> <binary>` on the Linux release binary before it is packaged; a failure stops the release before anything is published"
+        type: string
+        default: ""
       features:
         description: "Cargo features for the release binaries (comma-separated); crates.io always gets the plain crate"
         type: string
@@ -126,6 +134,8 @@ jobs:
       system-packages-brew: ${{ inputs.system-packages-brew }}
       include-windows: ${{ inputs.include-windows }}
       linux-target: ${{ inputs.linux-target }}
+      linux-runner: ${{ inputs.linux-runner }}
+      linux-verify-script: ${{ inputs.linux-verify-script }}
       features: ${{ inputs.features }}
 
   publish:
