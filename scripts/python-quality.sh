@@ -220,7 +220,18 @@ fi
 # 6 ─ licences ───────────────────────────────────────────────────────────────
 if [ "${RUN_LICENSES}" = "1" ]; then
   section "licences (lab-wide allow-list)"
-  if uv run --no-sync python - "${LICENSE_IGNORE}" <<'PY'
+  # Merge per-project [tool.quality].license_ignore with the env override.
+  LICENSE_IGNORE_ALL="${LICENSE_IGNORE}"
+  if proj_ignore=$(uv run --no-sync python - <<'PY'
+import tomllib
+with open("pyproject.toml", "rb") as fh:
+    v = tomllib.load(fh).get("tool", {}).get("quality", {}).get("license_ignore", [])
+print(" ".join(v) if isinstance(v, list) else str(v))
+PY
+  ); then
+    LICENSE_IGNORE_ALL="${LICENSE_IGNORE_ALL} ${proj_ignore}"
+  fi
+  if uv run --no-sync python - "${LICENSE_IGNORE_ALL}" <<'PY'
 import importlib.metadata as md, re, sys
 
 # Same list as config/deny.toml: permissive licences compatible with shipping
