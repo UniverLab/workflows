@@ -87,6 +87,10 @@ on:
         description: "Run cargo-machete (unused dependencies) inside the quality gate"
         type: boolean
         default: true
+      run-secret-scan:
+        description: "Run gitleaks (secret-scan.yml) over the commits of the pull request"
+        type: boolean
+        default: true
       release-build:
         description: "On a pull request into main, build the release binaries for every target (rust-release-build.yml) so a target that fails to compile turns the PR red; rust-release.yml then publishes these binaries instead of rebuilding"
         type: boolean
@@ -297,6 +301,11 @@ jobs:
           QUALITY_MACHETE: ${{ inputs.run-machete && '1' || '0' }}
           QUALITY_FEATURES: ${{ inputs.feature-flags }}
         run: bash .univerlab-workflows/scripts/rust-quality.sh
+
+  secret-scan:
+    name: Secret scan
+    if: inputs.run-secret-scan
+    uses: UniverLab/workflows/.github/workflows/secret-scan.yml@main
 
   release-build:
     name: Release build
