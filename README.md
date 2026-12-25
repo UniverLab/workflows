@@ -27,6 +27,11 @@ This repository centralizes CI/CD logic, reducing duplication across projects. E
 
 **Consumer usage:** See [Integration Guide](#integration-guide) below.
 
+### Secrets
+
+**Files:**
+- `.github/workflows/secret-scan.yml` — gitleaks over every commit a pull request adds. `rust-ci.yml` runs it by default (`run-secret-scan: false` turns it off); any other repo can call it on its own. Silence a false positive with a `gitleaks:allow` comment on the line or a rule in the repo's `.gitleaks.toml`
+
 ### Python
 
 **Files:**
