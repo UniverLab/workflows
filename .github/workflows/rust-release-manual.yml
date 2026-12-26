@@ -77,6 +77,38 @@ on:
         description: "Cargo features for the release binaries (comma-separated); crates.io always gets the plain crate"
         type: string
         default: ""
+      targets:
+        description: "JSON list of build targets (see rust-release-build.yml); empty keeps the default set"
+        type: string
+        default: ""
+      verify-linux:
+        description: "Script that verifies each Linux binary before anything is published (see rust-release-build.yml)"
+        type: string
+        default: ""
+      verify-linux-image:
+        description: "Container image verify-linux runs in"
+        type: string
+        default: ""
+      verify-macos:
+        description: "Script that verifies each macOS binary before anything is published"
+        type: string
+        default: ""
+      verify-windows:
+        description: "PowerShell script that verifies each Windows binary before anything is published"
+        type: string
+        default: ""
+      crates:
+        description: "Space-separated packages of a workspace to publish, in dependency order; empty publishes the one crate at the root"
+        type: string
+        default: ""
+      release-files:
+        description: "Space-separated files of the caller repo attached to the release and listed in SHA256SUMS.txt (for example install scripts)"
+        type: string
+        default: ""
+      dry-run:
+        description: "Rehearse: build, verify and package everything, check the crates with `cargo publish --dry-run`, and publish, tag and release nothing. Allowed from any branch"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -93,12 +125,14 @@ jobs:
   version:
     name: Check Version Bump
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       tag: ${{ steps.version.outputs.tag }}
       version: ${{ steps.version.outputs.version }}
     steps:
       - name: Release from main only
-        if: github.ref != 'refs/heads/main'
+        if: github.ref != 'refs/heads/main' && !inputs.dry-run
         run: |
           echo "::error::Releases run from main only (this run is on ${{ github.ref }})."
           exit 1
@@ -116,16 +150,21 @@ jobs:
           echo "tag=v${VERSION}" >> $GITHUB_OUTPUT
 
       - name: Check the version was bumped
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
-          if git rev-parse "${{ steps.version.outputs.tag }}" >/dev/null 2>&1; then
-            echo "::error::${{ steps.version.outputs.tag }} is already released. Bump the version in Cargo.toml (and Cargo.lock) before releasing."
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "::error::$TAG is already released. Bump the version in Cargo.toml (and Cargo.lock) before releasing."
             exit 1
           fi
 
   build:
     name: Build
     needs: version
-    uses: UniverLab/workflows/.github/workflows/rust-release-build.yml@main
+    permissions:
+      contents: read
+    # A local path, so the build is the one of the same commit the caller pinned.
+    uses: ./.github/workflows/rust-release-build.yml
     with:
       binary-name: ${{ inputs.binary-name }}
       alias-binary-names: ${{ inputs.alias-binary-names }}
@@ -137,32 +176,46 @@ jobs:
       linux-runner: ${{ inputs.linux-runner }}
       linux-verify-script: ${{ inputs.linux-verify-script }}
       features: ${{ inputs.features }}
+      targets: ${{ inputs.targets }}
+      verify-linux: ${{ inputs.verify-linux }}
+      verify-linux-image: ${{ inputs.verify-linux-image }}
+      verify-macos: ${{ inputs.verify-macos }}
+      verify-windows: ${{ inputs.verify-windows }}
 
   publish:
     name: Publish to crates.io
     needs: [version, build]
+    if: ${{ !inputs.dry-run }}
     # Waits for an admin's approval; the environment only accepts main.
     environment: production
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
 
       - name: Install system packages
         if: inputs.system-packages != ''
+        env:
+          PACKAGES: ${{ inputs.system-packages }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y ${{ inputs.system-packages }}
+          sudo apt-get install -y $PACKAGES
 
       # Trusted Publishing cannot create a crate, and a rerun after a failed
       # tag step must not publish twice. new: first publish with the org
       # token; published: this version is already on crates.io, skip.
       - name: Check crates.io
         id: registry
+        if: inputs.crates == ''
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
@@ -190,7 +243,7 @@ jobs:
       # Pre-releases (0.1.0-beta.4) are published too: Cargo never selects a
       # pre-release unless the user asks for it by exact version.
       - name: Cargo publish
-        if: steps.registry.outputs.state != 'published'
+        if: inputs.crates == '' && steps.registry.outputs.state != 'published'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.registry.outputs.state == 'new' && secrets.CARGO_REGISTRY_TOKEN || steps.auth.outputs.token }}
         run: |
@@ -201,33 +254,123 @@ jobs:
           cargo publish --locked
 
       - name: Add the owners team to a new crate
-        if: steps.registry.outputs.state == 'new'
+        if: inputs.crates == '' && steps.registry.outputs.state == 'new'
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-        run: cargo owner --add github:univerlab:owners "${{ steps.registry.outputs.crate }}" || echo "::warning::could not add github:univerlab:owners; run crates-owners.yml"
+          CRATE: ${{ steps.registry.outputs.crate }}
+        run: cargo owner --add github:univerlab:owners "$CRATE" || echo "::warning::could not add github:univerlab:owners; run crates-owners.yml"
+
+      # --- A workspace: several crates, in the caller's order -----------------
+
+      - name: Check crates.io (each crate)
+        id: many
+        if: inputs.crates != ''
+        env:
+          CRATES: ${{ inputs.crates }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          UA="UniverLab release workflow (github.com/UniverLab/workflows)"
+          metadata=$(cargo metadata --no-deps --format-version 1)
+          auth=false
+          for crate in $CRATES; do
+            [[ "$crate" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error::invalid crate name"; exit 1; }
+            found=$(jq -r --arg name "$crate" '.packages[] | select(.name == $name) | .version' <<<"$metadata")
+            [ "$found" = "$VERSION" ] || { echo "::error::${crate} is at '${found}', the release is ${VERSION}"; exit 1; }
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A "$UA" "https://crates.io/api/v1/crates/${crate}")
+            case "$code" in
+              200) auth=true ;;
+              404) ;;
+              *) echo "::error::crates.io answered ${code} for ${crate}"; exit 1 ;;
+            esac
+          done
+          echo "auth=${auth}" >> "$GITHUB_OUTPUT"
+
+      - name: Authenticate with crates.io for the workspace (trusted publishing)
+        id: many-auth
+        if: inputs.crates != '' && steps.many.outputs.auth == 'true'
+        uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
+
+      # A crate already there at this version is skipped, so a release that was
+      # cut halfway can be run again. The next crate is published only once the
+      # one before is in the index.
+      - name: Cargo publish (each crate)
+        if: inputs.crates != ''
+        env:
+          CRATES: ${{ inputs.crates }}
+          VERSION: ${{ needs.version.outputs.version }}
+          ORG_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+          OIDC_TOKEN: ${{ steps.many-auth.outputs.token }}
+        run: |
+          UA="UniverLab release workflow (github.com/UniverLab/workflows)"
+          index_path() {
+            local name=${1,,}
+            case ${#name} in
+              1) echo "1/$name" ;;
+              2) echo "2/$name" ;;
+              3) echo "3/${name:0:1}/$name" ;;
+              *) echo "${name:0:2}/${name:2:2}/$name" ;;
+            esac
+          }
+          in_index() {
+            curl -s -A "$UA" "https://index.crates.io/$(index_path "$1")" |
+              jq -e --arg v "$VERSION" 'select(.vers == $v)' >/dev/null 2>&1
+          }
+          for crate in $CRATES; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -A "$UA" "https://crates.io/api/v1/crates/${crate}/${VERSION}")
+            if [ "$code" = "200" ]; then
+              echo "${crate} ${VERSION}: already published, skipped"
+            else
+              new=$(curl -s -o /dev/null -w '%{http_code}' -A "$UA" "https://crates.io/api/v1/crates/${crate}")
+              if [ "$new" = "404" ]; then token=$ORG_TOKEN; else token=$OIDC_TOKEN; fi
+              if [ -z "$token" ]; then
+                echo "::error::No crates.io token for ${crate}: a new crate needs the org CARGO_REGISTRY_TOKEN (caller passes secrets: inherit)"
+                exit 1
+              fi
+              CARGO_REGISTRY_TOKEN="$token" cargo publish --locked -p "$crate"
+              if [ "$new" = "404" ]; then
+                CARGO_REGISTRY_TOKEN="$token" cargo owner --add github:univerlab:owners "$crate" ||
+                  echo "::warning::could not add github:univerlab:owners to ${crate}; run crates-owners.yml"
+              fi
+            fi
+            for attempt in $(seq 60); do
+              in_index "$crate" && break
+              [ "$attempt" -lt 60 ] || { echo "::error::${crate} ${VERSION} did not reach the index"; exit 1; }
+              sleep 10
+            done
+          done
 
   release:
     name: Tag and GitHub Release
     needs: [version, build, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
 
       - name: Create and push tag
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "${{ needs.version.outputs.tag }}" -m "Release ${{ needs.version.outputs.tag }}"
-          git push origin "${{ needs.version.outputs.tag }}"
+          git tag -a "$TAG" -m "Release $TAG"
+          git push origin "$TAG"
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: release-pkg-*
           path: artifacts
           merge-multiple: true
+
+      - name: Add the release files
+        if: inputs.release-files != ''
+        env:
+          FILES: ${{ inputs.release-files }}
+        run: cp -- $FILES artifacts/
 
       # One checksum file users (and the install scripts) can verify against.
       - name: Generate checksums
@@ -262,3 +405,58 @@ jobs:
           tag_name: ${{ needs.version.outputs.tag }}
           generate_release_notes: true
           files: artifacts/*
+
+  # dry-run only: everything the publish and release jobs would do, short of
+  # publishing, tagging and releasing. No environment and no secrets.
+  rehearse:
+    name: Rehearse (publishes nothing)
+    needs: [version, build]
+    if: inputs.dry-run
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
+
+      - name: Install system packages
+        if: inputs.system-packages != ''
+        env:
+          PACKAGES: ${{ inputs.system-packages }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y $PACKAGES
+
+      # Together, so a crate can depend on one that is not on crates.io yet.
+      - name: Cargo publish (dry run)
+        env:
+          CRATES: ${{ inputs.crates }}
+        run: |
+          args=()
+          for crate in $CRATES; do args+=(-p "$crate"); done
+          cargo publish --locked --dry-run "${args[@]}"
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: release-pkg-*
+          path: artifacts
+          merge-multiple: true
+
+      - name: Add the release files
+        if: inputs.release-files != ''
+        env:
+          FILES: ${{ inputs.release-files }}
+        run: cp -- $FILES artifacts/
+
+      - name: Generate checksums
+        run: |
+          cd artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
