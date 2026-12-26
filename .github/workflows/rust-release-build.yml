@@ -57,6 +57,26 @@ on:
         description: "Cargo features for every release build (comma-separated); empty builds the default features"
         type: string
         default: ""
+      targets:
+        description: 'JSON list of the targets to build instead of the default set, for example [{"target":"aarch64-unknown-linux-gnu","runner":"ubuntu-22.04-arm"}]. When set, linux-target, linux-runner and include-windows are ignored'
+        type: string
+        default: ""
+      verify-linux:
+        description: "Path in the caller repo of a script run as `bash <script> <binary>` against each packaged Linux binary, on its own runner and after every target is built"
+        type: string
+        default: ""
+      verify-linux-image:
+        description: "Container image verify-linux runs in (for example debian:12); empty runs it on the runner"
+        type: string
+        default: ""
+      verify-macos:
+        description: "Like verify-linux, for each macOS binary"
+        type: string
+        default: ""
+      verify-windows:
+        description: "Path of a PowerShell script run as `pwsh -File <script> <binary>` against each packaged Windows binary"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -85,6 +105,7 @@ jobs:
           WINDOWS: ${{ inputs.include-windows }}
           LINUX_TARGET: ${{ inputs.linux-target }}
           LINUX_RUNNER: ${{ inputs.linux-runner }}
+          TARGETS: ${{ inputs.targets }}
         run: |
           version=$(grep '^version = ' Cargo.toml | head -1 | sed 's/version = "\(.*\)"/\1/' | tr -d '\r' | xargs)
           tag="v${version}"
@@ -102,6 +123,16 @@ jobs:
             matrix="${matrix},{\"target\":\"x86_64-pc-windows-msvc\",\"os\":\"windows-latest\",\"archive\":\"zip\"}"
           fi
           matrix="${matrix}]"
+          # A caller's own list replaces the default set. Every value is checked,
+          # because it names a runner and reaches the build commands.
+          if [ -n "$TARGETS" ]; then
+            matrix=$(printf '%s' "$TARGETS" | jq -ec '
+              if type != "array" or length == 0 then error("targets must be a non-empty JSON list") else . end
+              | map(
+                  if ((.target // "") | test("^[a-z0-9_]+(-[a-z0-9_]+)+$")) and ((.runner // "") | test("^[A-Za-z0-9._-]+$"))
+                  then {target, os: .runner, archive: (if (.target | contains("windows")) then "zip" else "tar.gz" end)}
+                  else error("every target needs a valid target and runner: \(.)") end)')
+          fi
           mkdir -p meta
           jq -n --arg bin "$bin" --arg tag "$tag" --arg tree "$tree" --arg sha "$(git rev-parse HEAD)" \
             '{bin: $bin, tag: $tag, tree: $tree, sha: $sha}' > meta/meta.json
@@ -139,16 +170,20 @@ jobs:
 
       - name: Install system packages
         if: runner.os == 'Linux' && inputs.system-packages != ''
+        env:
+          PACKAGES: ${{ inputs.system-packages }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y ${{ inputs.system-packages }}
+          sudo apt-get install -y $PACKAGES
 
       # The macOS runners get no build dependencies at all without this. A crate
       # that needs protoc builds on Linux and fails on darwin — which is exactly
       # what this job exists to catch before the merge.
       - name: Install system packages (macOS)
         if: runner.os == 'macOS' && inputs.system-packages-brew != ''
-        run: brew install ${{ inputs.system-packages-brew }}
+        env:
+          FORMULAE: ${{ inputs.system-packages-brew }}
+        run: brew install $FORMULAE
 
       - name: Install musl tools
         if: matrix.target == 'x86_64-unknown-linux-musl'
@@ -162,7 +197,9 @@ jobs:
       - name: Build
         env:
           FEATURES: ${{ inputs.features }}
-        run: cargo build --locked --release --target ${{ matrix.target }} ${FEATURES:+--features "$FEATURES"}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: cargo build --locked --release --target "$TARGET" ${FEATURES:+--features "$FEATURES"}
 
       - name: Verify the Linux binary
         if: runner.os == 'Linux' && inputs.linux-verify-script != ''
@@ -175,11 +212,14 @@ jobs:
         if: matrix.archive == 'tar.gz'
         env:
           ALIASES: ${{ inputs.alias-binary-names }}
+          BIN: ${{ needs.meta.outputs.bin }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
           mkdir -p dist
-          cd target/${{ matrix.target }}/release
-          for b in ${{ needs.meta.outputs.bin }} $ALIASES; do
-            tar czf "../../../dist/${b}-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.tar.gz" "$b"
+          cd "target/$TARGET/release"
+          for b in $BIN $ALIASES; do
+            tar czf "../../../dist/${b}-${TAG}-${TARGET}.tar.gz" "$b"
           done
 
       - name: Package (windows)
@@ -187,12 +227,15 @@ jobs:
         shell: pwsh
         env:
           ALIASES: ${{ inputs.alias-binary-names }}
+          BIN: ${{ needs.meta.outputs.bin }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          cd target/${{ matrix.target }}/release
-          $bins = @("${{ needs.meta.outputs.bin }}") + ($env:ALIASES -split '\s+' | Where-Object { $_ })
+          cd "target/$env:TARGET/release"
+          $bins = @($env:BIN) + ($env:ALIASES -split '\s+' | Where-Object { $_ })
           foreach ($b in $bins) {
-            Compress-Archive -Path "$b.exe" -DestinationPath "../../../dist/$b-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.zip"
+            Compress-Archive -Path "$b.exe" -DestinationPath "../../../dist/$b-$env:TAG-$env:TARGET.zip"
           }
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -201,3 +244,68 @@ jobs:
           path: dist/*-${{ needs.meta.outputs.tag }}-${{ matrix.target }}.*
           if-no-files-found: error
           retention-days: 30
+
+  # Only for callers that pass a verify script. Each leg takes the packaged
+  # archive to a fresh runner of the same system, so what is proven is what would
+  # be published. A caller's publish job waits for this whole workflow.
+  verify:
+    name: Verify ${{ matrix.target }}
+    needs: [meta, build]
+    if: inputs.verify-linux != '' || inputs.verify-macos != '' || inputs.verify-windows != ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.meta.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-pkg-${{ matrix.target }}
+          path: release-under-test
+
+      - name: Verify (Linux)
+        if: runner.os == 'Linux' && inputs.verify-linux != ''
+        env:
+          SCRIPT: ${{ inputs.verify-linux }}
+          IMAGE: ${{ inputs.verify-linux-image }}
+          BIN: ${{ needs.meta.outputs.bin }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p unpacked
+          tar xzf "release-under-test/${BIN}-${TAG}-${TARGET}.tar.gz" -C unpacked
+          if [ -z "$IMAGE" ]; then
+            bash "$SCRIPT" "$PWD/unpacked/$BIN"
+          else
+            docker run --rm -v "$PWD:/caller:ro" -w /tmp "$IMAGE" bash "/caller/$SCRIPT" "/caller/unpacked/$BIN"
+          fi
+
+      - name: Verify (macOS)
+        if: runner.os == 'macOS' && inputs.verify-macos != ''
+        env:
+          SCRIPT: ${{ inputs.verify-macos }}
+          BIN: ${{ needs.meta.outputs.bin }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p unpacked
+          tar xzf "release-under-test/${BIN}-${TAG}-${TARGET}.tar.gz" -C unpacked
+          bash "$SCRIPT" "$PWD/unpacked/$BIN"
+
+      - name: Verify (Windows)
+        if: runner.os == 'Windows' && inputs.verify-windows != ''
+        shell: pwsh
+        env:
+          SCRIPT: ${{ inputs.verify-windows }}
+          BIN: ${{ needs.meta.outputs.bin }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          Expand-Archive -Path "release-under-test/$env:BIN-$env:TAG-$env:TARGET.zip" -DestinationPath unpacked
+          & pwsh -NoProfile -File $env:SCRIPT (Join-Path $PWD "unpacked/$env:BIN.exe")
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
